@@ -477,7 +477,9 @@ class Audit:
         try:
             nt = ast.parse(new)
         except (SyntaxError, ValueError) as e:
-            if _parse(old) is not None:
+            # Added files have no old source to parse, but their syntax still
+            # needs to be reported as a regression in the proposed change.
+            if ch.status == "A" or _parse(old) is not None:
                 self.add("syntax_error", ch.path, getattr(e, "lineno", None) or 1, f"no longer parses: {getattr(e, 'msg', e)}")
             return None, None
         ns, ot = py_syms(nt), _parse(old)
@@ -635,6 +637,22 @@ def load_cfg(repo, path=None):
         user = tomllib.loads(p.read_text("utf-8"))
     except OSError:
         return cfg
+    except tomllib.TOMLDecodeError as e:
+        raise SystemExit(f"ghostcommit: invalid config {p}: {e}") from e
+
+    for section in ("thresholds", "weights", "llm"):
+        if section in user and not isinstance(user[section], dict):
+            raise SystemExit(f"ghostcommit: config [{section}] must be a table")
+    if "ignore" in user and (not isinstance(user["ignore"], list) or not all(isinstance(x, str) for x in user["ignore"])):
+        raise SystemExit("ghostcommit: config ignore must be a list of strings")
+    if "fail_on" in user and user["fail_on"] is not None and not isinstance(user["fail_on"], int):
+        raise SystemExit("ghostcommit: config fail_on must be an integer")
+    for name, value in user.get("thresholds", {}).items():
+        if name in cfg["thresholds"] and not isinstance(value, int):
+            raise SystemExit(f"ghostcommit: config thresholds.{name} must be an integer")
+    for name, value in user.get("weights", {}).items():
+        if name in KINDS and not isinstance(value, int):
+            raise SystemExit(f"ghostcommit: config weights.{name} must be an integer")
     for k, v in user.items():
         if k not in cfg:
             continue

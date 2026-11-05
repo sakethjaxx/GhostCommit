@@ -300,6 +300,24 @@ def test_regex_fallback_without_tree_sitter():
         audit.symbols_ts = saved
 
 
+def test_added_file_syntax_error():
+    r = Repo({"a.py": "x = 1\n"})
+    r.write({"new.py": "def f(:\n    pass\n"})
+    assert "syntax_error" in kinds(r.audit())
+
+
+def test_invalid_config_exits():
+    for bad in ("fail_on = [", 'fail_on = "x"', 'ignore = "x"', '[thresholds]\nred = "x"'):
+        r = Repo({"a.py": "x = 1\n"})
+        r.write({"a.py": "x = 2\n", ".ghostcommit.toml": bad})
+        try:
+            r.audit()
+        except SystemExit as e:
+            assert "ghostcommit" in str(e), e
+        else:
+            raise AssertionError(f"accepted bad config: {bad!r}")
+
+
 HOOK = Path(__file__).resolve().parent.parent / "hooks" / "capture_intent.py"
 
 
