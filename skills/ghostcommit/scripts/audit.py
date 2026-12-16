@@ -21,7 +21,9 @@ import time
 import tomllib
 from collections import Counter
 from dataclasses import asdict, dataclass, field
-from pathlib import Path
+from functools import cached_property
+from pathlib import Path, PurePosixPath
+from urllib.parse import quote
 
 try:  # optional: tree-sitter symbol diff for JS/TS/Go; regex fallback when absent
     import symbols_ts
@@ -29,7 +31,7 @@ except ImportError:
     symbols_ts = None
 
 VERSION = "0.1.0"
-EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+CONFIG_NAME = ".ghostcommit.toml"
 
 # kind: (points per hit, cap per finding, cap across the diff, description)
 KINDS = {
@@ -124,7 +126,7 @@ CTX_NAME = re.compile(r"\s*(?:async\s+)?([A-Za-z_$][\w$]*)\s*\(")
 @dataclass
 class Change:
     path: str
-    status: str = "M"  # A M D R
+    status: str = "M"  # A C D M R T
     old_path: str = ""
     added: list = field(default_factory=list)  # (lineno, text)
     removed: list = field(default_factory=list)
@@ -144,8 +146,16 @@ class Finding:
     points: int = 0
 
 
-def git(repo, *args):
+class AuditError(Exception):
+    pass
+
+
+def git(repo, *args, check=False):
     r = subprocess.run(["git", "-C", str(repo), "-c", "core.quotepath=off", *args], capture_output=True)
+    if r.returncode and check:
+        detail = redact(r.stderr.decode("utf-8", "replace").strip())
+        message = f"git {args[0]} failed ({r.returncode})"
+        raise AuditError(f"{message}: {detail}" if detail else message)
     return r.stdout.decode("utf-8", "replace") if r.returncode == 0 else None
 
 
@@ -162,43 +172,54 @@ def is_comment(line, ext):
 
 
 def parse_diff(text):
-    changes, cur, in_hunk, old_no, new_no = [], None, False, 0, 0
-    for line in text.split("\n"):
-        if line.startswith("diff --git "):
-            m = re.match(r"diff --git a/(.+) b/\1$", line) or re.match(r"diff --git a/(.+) b/(.+)$", line)
-            cur = Change(m.group(m.lastindex))
-            changes.append(cur)
-            in_hunk = False
-            continue
-        if cur is None:
-            continue
-        cur.patch.append(line)
-        if not in_hunk or line.startswith("@@"):
-            m = HUNK.match(line)
-            if m:
-                in_hunk, old_no, new_no = True, int(m[1]), int(m[2])
-                if m[3].strip():
-                    cur.ctx.add(m[3].strip())
-            elif line.startswith("new file mode"):
-                cur.status = "A"
-            elif line.startswith("deleted file mode"):
-                cur.status = "D"
-            elif line.startswith("rename from "):
-                cur.status, cur.old_path = "R", line[12:]
-            elif line.startswith("rename to "):
-                cur.path = line[10:]
-            elif line.startswith(("Binary files", "GIT binary patch")):
-                cur.binary = True
+    if not text:
+        return []
+    raw, sep, patch = text.partition("\0\0")
+    if not sep:
+        raise AuditError("Git diff is missing its raw path metadata")
+    fields = iter(raw.split("\0"))
+    changes = []
+    for header, path in zip(fields, fields, strict=True):
+        status = header.rsplit(" ", 1)[-1][0]
+        if status == "U":
+            raise AuditError("Git diff contains unresolved merge conflicts")
+        if status in {"C", "R"}:
+            changes.append(Change(next(fields), status, old_path=path))
+        else:
+            changes.append(Change(path, status))
+
+    # The raw records and patch sections share Git's order. A type change
+    # emits a deletion patch followed by an addition patch for the same path.
+    sections = re.split(r"(?m)^diff --git [^\n]*\n", patch)[1:]
+    if len(sections) != sum(2 if ch.status == "T" else 1 for ch in changes):
+        raise AuditError("Git diff path metadata does not match its patch sections")
+    patches = iter(sections)
+    for ch in changes:
+        for _ in range(2 if ch.status == "T" else 1):
+            parse_patch(ch, next(patches))
+    return changes
+
+
+def parse_patch(ch, patch):
+    in_hunk, old_no, new_no = False, 0, 0
+    for line in patch.split("\n"):
+        ch.patch.append(line)
+        if m := HUNK.match(line):
+            in_hunk, old_no, new_no = True, int(m[1]), int(m[2])
+            if m[3].strip():
+                ch.ctx.add(m[3].strip())
+        elif not in_hunk:
+            if line.startswith(("Binary files", "GIT binary patch")):
+                ch.binary = True
         elif line.startswith("+"):
-            cur.added.append((new_no, line[1:]))
+            ch.added.append((new_no, line[1:]))
             new_no += 1
         elif line.startswith("-"):
-            cur.removed.append((old_no, line[1:]))
+            ch.removed.append((old_no, line[1:]))
             old_no += 1
         elif line.startswith(" "):
             old_no += 1
             new_no += 1
-    return changes
 
 
 def decl_names(lines):
@@ -257,7 +278,12 @@ def _feat(fn):
         "raises": sum(isinstance(n, (ast.Raise, ast.Assert)) for n in ns),
         "guards": sum(isinstance(n, ast.If) and isinstance(n.body[-1], TERMINAL) for n in ns),
         "ann": sum(x.annotation is not None for x in args) + (getattr(fn, "returns", None) is not None),
-        "sig": ([x.arg for x in args], len(a.defaults) + sum(d is not None for d in a.kw_defaults)) if a else None,
+        "sig": (
+            tuple(x.arg for x in a.posonlyargs), tuple(x.arg for x in a.args),
+            a.vararg.arg if a.vararg else None, tuple(x.arg for x in a.kwonlyargs),
+            a.kwarg.arg if a.kwarg else None, tuple(ast.dump(d) for d in a.defaults),
+            tuple(ast.dump(d) if d is not None else None for d in a.kw_defaults),
+        ) if a else None,
         "stmts": sum(isinstance(n, ast.stmt) and not _trivial(n) for n in ns),
     }
 
@@ -279,15 +305,59 @@ def py_syms(tree):
     return out
 
 
+class Snapshot:
+    def __init__(self, repo, ref):
+        self.repo = repo
+        self.ref = ref  # None: worktree, "": empty tree, ":": index, otherwise commit ID
+
+    @cached_property
+    def files(self):
+        if self.ref == ":":
+            raw = git(self.repo, "ls-files", "--cached", "-z", check=True)
+        elif self.ref:
+            raw = git(self.repo, "ls-tree", "-r", "--name-only", "-z", self.ref, check=True)
+        else:
+            raw = ""
+        return {p for p in raw.split("\0") if p}
+
+    @cached_property
+    def dirs(self):
+        return {str(parent) for path in self.files for parent in PurePosixPath(path).parents}
+
+    def exists(self, path):
+        if self.ref is None:
+            return (self.repo / path).exists()
+        return path in self.files or path in self.dirs
+
+    def glob(self, directory, pattern):
+        if self.ref is None:
+            return (p.relative_to(self.repo).as_posix() for p in (self.repo / directory).glob(pattern))
+        return (p for p in self.files if str(PurePosixPath(p).parent) == directory and fnmatch.fnmatchcase(PurePosixPath(p).name, pattern))
+
+    def read(self, path):
+        if self.ref is None:
+            try:
+                return (self.repo / path).read_text("utf-8", errors="replace")
+            except (FileNotFoundError, IsADirectoryError):
+                return None
+            except OSError as e:
+                raise AuditError(f"cannot read {path}: {e.strerror}") from e
+        if path in self.files:
+            spec = ":" + path if self.ref == ":" else f"{self.ref}:{path}"
+            return git(self.repo, "show", "--no-textconv", spec, check=True)
+        return None
+
+
 class Audit:
-    def __init__(self, repo, cfg):
-        self.repo, self.cfg = repo, cfg
+    def __init__(self, repo):
+        self.repo = repo
+        self.findings: list[Finding] = []
+        self._deps: dict = {}
+
+    def configure(self, cfg):
+        self.cfg = cfg
         w = cfg["weights"]  # a configured weight also lifts that kind's caps, or it would be silently clamped
         self.kinds = {k: (w.get(k, v[0]), max(v[1], w.get(k, 0)), max(v[2], w.get(k, 0)), v[3]) for k, v in KINDS.items()}
-        self.findings: list[Finding] = []
-        self.mode = "staged"
-        self.old_ref = "HEAD"
-        self._deps: dict = {}
 
     # ----- findings -----
     def add(self, kind, file, line, why, symbol="", n=1, lines=None, points=None):
@@ -296,22 +366,29 @@ class Audit:
         self.findings.append(Finding(kind, file, line, redact(why), symbol, lines or [line], pts))
 
     # ----- acquisition -----
-    def collect(self, base):
-        flags = ("diff", "--no-color", "--no-ext-diff", "-U3", "--find-renames")
-        has_head = git(self.repo, "rev-parse", "--verify", "-q", "HEAD") is not None
-        head = "HEAD" if has_head else EMPTY_TREE
+    def collect(self, base, staged_only):
+        flags = ("diff", "--raw", "-z", "--patch", "--no-color", "--no-ext-diff", "--no-textconv",
+                 "--no-relative", "--submodule=short", "-U3", "--find-renames")
+        head = (git(self.repo, "rev-parse", "--verify", "-q", "HEAD") or "").strip()
         untracked = []
-        if base:
-            mb = (git(self.repo, "merge-base", base, "HEAD") or base).strip()
-            self.mode, self.old_ref = "base", mb
-            text = git(self.repo, *flags, mb, "HEAD") or ""
+        if base is not None:
+            if not head or not base:
+                raise AuditError("base mode requires a base ref and a HEAD commit")
+            base_commit = git(self.repo, "rev-parse", "--verify", "--end-of-options", f"{base}^{{commit}}", check=True).strip()
+            before = git(self.repo, "merge-base", base_commit, head, check=True).strip()
+            self.mode, after = "base", head
+            text = git(self.repo, *flags, before, after, "--", check=True)
         else:
-            text = git(self.repo, *flags, "--cached") or ""
-            self.old_ref = head
-            if not text.strip():
-                self.mode = "worktree"
-                text = git(self.repo, *flags, head) or ""
-                untracked = [p for p in (git(self.repo, "ls-files", "-o", "--exclude-standard", "-z") or "").split("\0") if p]
+            before = head
+            self.mode, after = "staged", ":"
+            commits = (head,) if head else ()
+            text = git(self.repo, *flags, "--cached", *commits, "--", check=True)
+            if not text and not staged_only:
+                self.mode, after = "worktree", None
+                text = git(self.repo, *flags, *commits, "--", check=True)
+                untracked = [p for p in git(self.repo, "ls-files", "-o", "--exclude-standard", "-z", check=True).split("\0") if p]
+        self.before = Snapshot(self.repo, before)
+        self.after = Snapshot(self.repo, after)
         changes = parse_diff(text)
         for p in untracked:
             fp = self.repo / p
@@ -323,23 +400,17 @@ class Audit:
                 continue
             lines = raw.decode("utf-8", "replace").splitlines()
             changes.append(Change(p, "A", added=[(i + 1, l) for i, l in enumerate(lines)], patch=["+" + l for l in lines]))
-        ign = self.cfg["ignore"]
-        return [c for c in changes if not any(fnmatch.fnmatch(c.path, g) for g in ign)]
+        return changes
 
     def old_src(self, ch):
         if ch.status == "A":
             return None
-        return git(self.repo, "show", f"{self.old_ref}:{ch.old_path or ch.path}")
+        return self.before.read(ch.old_path or ch.path)
 
     def new_src(self, ch):
         if ch.status == "D":
             return None
-        if self.mode == "worktree":
-            try:
-                return (self.repo / ch.path).read_text("utf-8", errors="replace")
-            except OSError:
-                return None
-        return git(self.repo, "show", (":" if self.mode == "staged" else "HEAD:") + ch.path)
+        return self.after.read(ch.path)
 
     # ----- dependency lookup -----
     def py_declared(self):
@@ -347,7 +418,7 @@ class Audit:
             names = set()
             norm = lambda s: re.split(r"[\s\[<>=!~;@(]", s.strip(), maxsplit=1)[0].lower().replace("-", "_").replace(".", "_")
             try:
-                d = tomllib.loads((self.repo / "pyproject.toml").read_text("utf-8"))
+                d = tomllib.loads(self.after.read("pyproject.toml") or "")
                 proj = d.get("project", {})
                 names |= {norm(x) for x in proj.get("dependencies", [])}
                 for v in proj.get("optional-dependencies", {}).values():
@@ -355,31 +426,26 @@ class Audit:
                 for v in d.get("dependency-groups", {}).values():
                     names |= {norm(x) for x in v if isinstance(x, str)}
                 names |= {k.lower().replace("-", "_") for k in d.get("tool", {}).get("poetry", {}).get("dependencies", {})}
-            except (OSError, tomllib.TOMLDecodeError):
+            except (AttributeError, TypeError, tomllib.TOMLDecodeError):
                 pass
-            for f in self.repo.glob("requirements*.txt"):
-                try:
-                    names |= {norm(l) for l in f.read_text("utf-8").splitlines() if l.strip() and not l.lstrip().startswith(("#", "-"))}
-                except OSError:
-                    pass
+            for f in self.after.glob(".", "requirements*.txt"):
+                lines = (self.after.read(f) or "").splitlines()
+                names |= {norm(l) for l in lines if l.strip() and not l.lstrip().startswith(("#", "-"))}
             self._deps["py"] = names
         return self._deps["py"]
 
     def js_declared(self, path):
-        d = (self.repo / path).parent
-        while True:
-            pj = d / "package.json"
-            if pj.exists():
+        for d in PurePosixPath(path).parents:
+            pj = (d / "package.json").as_posix()
+            if self.after.exists(pj):
                 if pj not in self._deps:
                     try:
-                        j = json.loads(pj.read_text("utf-8"))
+                        j = json.loads(self.after.read(pj) or "")
                         self._deps[pj] = {k for s in ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies") for k in j.get(s, {})}
-                    except (OSError, ValueError):
+                    except (AttributeError, TypeError, ValueError):
                         self._deps[pj] = None
                 return self._deps[pj]
-            if d == self.repo or d == d.parent:
-                return None
-            d = d.parent
+        return None
 
     @staticmethod
     def pep723_deps(src):
@@ -392,15 +458,15 @@ class Audit:
         return {re.split(r"[\s\[<>=!~;@(]", d.strip(), maxsplit=1)[0].lower().replace("-", "_").replace(".", "_") for d in deps}
 
     def py_resolves(self, top, level, path, extra=frozenset()):
-        here = (self.repo / path).parent
+        parents = list(PurePosixPath(path).parents)
         if level:
-            base = here
-            for _ in range(level - 1):
-                base = base.parent
-            return not top or (base / f"{top}.py").exists() or (base / top).is_dir()
+            if level > len(parents):
+                return False
+            base = parents[level - 1]
+            return not top or any(self.after.exists((base / p).as_posix()) for p in (f"{top}.py", top))
         if top in sys.stdlib_module_names:
             return True
-        if any((self.repo / p).exists() for p in (f"{top}.py", top, f"src/{top}", f"src/{top}.py")) or (here / f"{top}.py").exists() or (here / top).is_dir():
+        if any(self.after.exists((base / p).as_posix()) for base in (PurePosixPath("."), PurePosixPath("src"), parents[0]) for p in (f"{top}.py", top)):
             return True
         try:
             if importlib.util.find_spec(top):
@@ -428,7 +494,11 @@ class Audit:
                 declared = self.js_declared(ch.path)
                 if declared is None or pkg in NODE_BUILTINS or pkg in declared or f"@types/{pkg}" in declared:
                     continue
-                if (self.repo / "node_modules" / pkg).exists() or any((self.repo / b / pkg.split("/")[0]).exists() or list((self.repo / b).glob(pkg.split("/")[0] + ".*")) for b in ("src", ".")):
+                name = pkg.split("/")[0]
+                if (self.repo / "node_modules" / pkg).exists() or any(
+                    self.after.exists((PurePosixPath(b) / name).as_posix()) or next(self.after.glob(b, name + ".*"), None)
+                    for b in ("src", ".")
+                ):
                     continue
                 self.add("phantom_import", ch.path, no, f"import '{pkg}' is not in package.json or node_modules")
 
@@ -447,7 +517,7 @@ class Audit:
         if fo["ann"] > fn_["ann"]:
             self.add("dropped_types", path, line, f"{q}: {fo['ann'] - fn_['ann']} type annotation(s) dropped", q, n=fo["ann"] - fn_["ann"])
         if fo["sig"] and fn_["sig"] and fo["sig"] != fn_["sig"]:
-            self.add("signature_changed", path, line, f"{q}: signature {fo['sig'][0]}+{fo['sig'][1]}dflt -> {fn_['sig'][0]}+{fn_['sig'][1]}dflt", q)
+            self.add("signature_changed", path, line, f"{q}: function parameters or defaults changed", q)
         if fo["stmts"] >= 3 and fn_["stmts"] == 0 and fn_["sig"]:
             self.add("gutted_body", path, line, f"{q}: {fo['stmts']} statements replaced by a stub", q)
 
@@ -504,6 +574,9 @@ class Audit:
         R = [(n, t) for n, t in ch.removed if not SUPPRESS.search(t)]
         is_test = bool(TEST.search(path))
         sym = None
+        policy_changed = CONFIG_NAME in (path, ch.old_path)
+        if policy_changed:
+            self.add("quiet_risk", path, 1, "audit policy changed", points=6)
         if ch.status == "D":
             if is_test:
                 self.add("deleted_test_file", path, 1, f"test file deleted ({len(ch.removed)} lines)")
@@ -512,10 +585,11 @@ class Audit:
             if ext in PY and (old := self.old_src(ch)) and (ot := _parse(old)):
                 sym = {"added": [], "removed": sorted(_funcs(ot)), "changed": []}
             return sym
-        for rx, label, pts in QUIET:
-            if rx.search(path):
-                self.add("quiet_risk", path, 1, f"{label} changed", points=pts)
-                break
+        if not policy_changed:
+            for rx, label, pts in QUIET:
+                if rx.search(path):
+                    self.add("quiet_risk", path, 1, f"{label} changed", points=pts)
+                    break
         if GENERATED.search(path) or ch.binary or QUIET[0][0].search(path):
             return None
 
@@ -526,16 +600,19 @@ class Audit:
                 tree, sym = self.py_check(ch, old, new)
         elif ext in JS | {".go"} and (new := self.new_src(ch)) is not None:
             sym = self.ts_check(ch, self.old_src(ch), new, ext)
-        elif ext in {".json", ".toml"} and (new := self.new_src(ch)) is not None and (old := self.old_src(ch)) is not None:
+        elif ext in {".json", ".toml"} and (new := self.new_src(ch)) is not None:
             load = json.loads if ext == ".json" else tomllib.loads
+            old = self.old_src(ch)
             try:
-                load(old)
+                if old is not None:
+                    load(old)
+            except ValueError:
+                pass  # old was already broken
+            else:
                 try:
                     load(new)
-                except Exception as e:  # noqa: BLE001 - any parse failure counts
-                    self.add("syntax_error", path, 1, f"no longer parses: {str(e)[:80]}")
-            except Exception:  # noqa: BLE001 - old was already broken
-                pass
+                except ValueError as e:
+                    self.add("syntax_error", path, getattr(e, "lineno", None) or 1, f"invalid {ext[1:].upper()}: {str(e)[:80]}")
         structured = sym is not None  # python ast or tree-sitter handled error-handling/types; skip the regex versions
         if sym is None and ext in CODE:
             names_a, names_r = decl_names(A), decl_names(R)
@@ -600,7 +677,7 @@ class Audit:
                 self.add("magic_value", path, ln[0], f"hardcoded literal(s): {', '.join(vals[:3])}", n=len(vals), lines=ln)
         # phantom imports
         if ext in PY | JS:
-            self.phantom_imports(ch, A, ext, tree, self.pep723_deps(self.new_src(ch)) if ext in PY else frozenset())
+            self.phantom_imports(ch, A, ext, tree, self.pep723_deps(new) if ext in PY else frozenset())
         # reformat noise
         norm = lambda L: Counter("".join(t.split()) for _, t in L if t.strip())
         same = sum((norm(R) & norm(A)).values())
@@ -630,13 +707,14 @@ def derive_task(repo, task):
     return "", "none"
 
 
-def load_cfg(repo, path=None):
+def load_cfg(snapshot, path=None):
     cfg = {k: (dict(v) if isinstance(v, dict) else v) for k, v in DEFAULT_CFG.items()}
-    p = Path(path) if path else repo / ".ghostcommit.toml"
+    p = Path(path) if path else CONFIG_NAME
     try:
-        user = tomllib.loads(p.read_text("utf-8"))
-    except OSError:
-        return cfg
+        text = p.read_text("utf-8") if path else snapshot.read(CONFIG_NAME)
+        user = tomllib.loads(text or "")
+    except (OSError, UnicodeError) as e:
+        raise SystemExit(f"ghostcommit: cannot read config {p}: {e}") from e
     except tomllib.TOMLDecodeError as e:
         raise SystemExit(f"ghostcommit: invalid config {p}: {e}") from e
 
@@ -678,14 +756,18 @@ def off_spec(a, changes, task, syms):
             a.add("off_spec_hint", p, 1, f"no overlap with task vocabulary ({', '.join(sorted(toks))[:60]})")
 
 
-def run(repo=".", task=None, base=None, config=None, max_diff_chars=6000):
+def run(repo=".", task=None, base=None, config=None, max_diff_chars=6000, *, staged_only=False):
+    if base is not None and staged_only:
+        raise AuditError("--base and --staged cannot be combined")
     top = git(Path(repo), "rev-parse", "--show-toplevel")
     if top is None:
         raise SystemExit("ghostcommit: not a git repository")
     repo = Path(top.strip())
-    cfg = load_cfg(repo, config)
-    a = Audit(repo, cfg)
-    changes = a.collect(base)
+    a = Audit(repo)
+    changes = a.collect(base, staged_only)
+    cfg = load_cfg(a.after if a.mode == "worktree" else a.before, config)
+    a.configure(cfg)
+    changes = [c for c in changes if CONFIG_NAME in (c.path, c.old_path) or not any(fnmatch.fnmatch(c.path, g) for g in cfg["ignore"])]
     task, task_src = derive_task(repo, task)
     task = redact(task)  # prompts can contain pasted secrets; the task goes into reports and LLM requests
     syms = {}
@@ -762,7 +844,7 @@ def sarif(rep):
             "tool": {"driver": {"name": "ghostcommit", "version": VERSION, "rules": [{"id": k, "shortDescription": {"text": v[3]}} for k, v in KINDS.items()]}},
             "results": [{
                 "ruleId": f["kind"], "level": level(f["points"]), "message": {"text": f["why"]},
-                "locations": [{"physicalLocation": {"artifactLocation": {"uri": f["file"]}, "region": {"startLine": max(1, f["line"])}}}],
+                "locations": [{"physicalLocation": {"artifactLocation": {"uri": quote(f["file"])}, "region": {"startLine": max(1, f["line"])}}}],
             } for f in rep["findings"]],
         }],
     }
@@ -772,6 +854,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(prog="audit.py", description="GhostCommit core audit (stdlib only, report-only).")
     ap.add_argument("--task", help="what the change was supposed to do")
     ap.add_argument("--base", help="audit REF...HEAD instead of local changes")
+    ap.add_argument("--staged", action="store_true", help="audit only the index, including when it is empty")
     ap.add_argument("--json", action="store_true", help="machine-readable report on stdout")
     ap.add_argument("--sarif", metavar="PATH", help="also write SARIF 2.1.0 to PATH")
     ap.add_argument("--fail-on", type=int, help="exit 1 when score >= N")
@@ -782,7 +865,11 @@ def main(argv=None):
     args = ap.parse_args(argv)
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    rep = run(args.repo, args.task, args.base, args.config, args.max_diff_chars)
+    try:
+        rep = run(args.repo, args.task, args.base, args.config, args.max_diff_chars, staged_only=args.staged)
+    except AuditError as e:
+        print(f"ghostcommit: {e}", file=sys.stderr)
+        return 2
     if args.sarif:
         Path(args.sarif).write_text(json.dumps(sarif(rep), indent=2), "utf-8")
     if args.json:

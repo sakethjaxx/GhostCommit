@@ -52,7 +52,7 @@ python skills/ghostcommit/scripts/ghostcommit.py --task "add retry to fetch" -v
 python skills/ghostcommit/scripts/ghostcommit.py --no-llm          # deterministic checks only
 python skills/ghostcommit/scripts/ghostcommit.py --base origin/main # audit a whole branch
 ```
-Scope is the staged diff; if nothing is staged, the working tree plus untracked files (agents rarely stage).
+Scope is the staged diff. If nothing is staged, GhostCommit checks the working tree plus untracked files. Use `--staged` to check only the index, including an empty index. The pre-commit hook uses this mode. A Git acquisition error exits with code 2.
 
 **Pre-commit gate**
 ```bash
@@ -81,9 +81,9 @@ One OpenAI-compatible client, strict JSON-schema output with a `json_object` fal
 | `ollama` (default) | `qwen2.5-coder:7b` | local [Ollama](https://ollama.com), no key |
 | `groq` | `openai/gpt-oss-20b` | `GROQ_API_KEY` |
 | `openrouter` | `openai/gpt-oss-20b` | `OPENROUTER_API_KEY` |
-| any | `--base-url` + `--model` | `GHOSTCOMMIT_API_KEY` if remote |
+| any | `--base-url` + `--model` | `GHOSTCOMMIT_API_KEY` for a custom remote HTTPS endpoint |
 
-Override with `--model`, `--base-url`, `--timeout`, `--max-files` or env `GHOSTCOMMIT_PROVIDER/MODEL/BASE_URL/API_KEY/TIMEOUT`.
+Select a remote provider with `--provider` or `GHOSTCOMMIT_PROVIDER`. For a custom endpoint, set `--base-url` or `GHOSTCOMMIT_BASE_URL`. Repository config can set the model. Provider-specific keys are scoped to their provider, and `GHOSTCOMMIT_API_KEY` applies when you explicitly set a URL. Override the model or timeout with `--model`, `--timeout`, `GHOSTCOMMIT_MODEL`, or `GHOSTCOMMIT_TIMEOUT`.
 
 - **Speed and quality depend on your hardware.** A 3B-7B model on CPU takes tens of seconds per file and a 3B model hallucinated findings in my smoke test. Prefer a 7B+ coder model, a GPU, or a hosted open model such as Groq. That is why LLM findings are weighted low.
 - **Privacy.** Local endpoints send nothing off your machine. Remote endpoints receive a **secret-redacted** diff and the CLI says so. Redaction is pattern-based, not a guarantee.
@@ -101,10 +101,9 @@ weak_cap = 35
 [weights]            # points per hit for any finding kind
 secret = 60
 [llm]
-provider = "groq"
-model = "openai/gpt-oss-20b"
+model = "qwen2.5-coder:7b"
 ```
-Suppress a line with a comment containing `ghostcommit: ok`. Editing `.ghostcommit.toml` is itself flagged, so the gate cannot be loosened silently.
+Suppress a line with a comment containing `ghostcommit: ok`. Staged audits read policy from `HEAD`, and branch audits read it from the merge base. A first commit uses defaults. Working-tree audits use the checked-out config. Use `--config PATH` to select a policy explicitly. Staged and branch reports flag changes to `.ghostcommit.toml` even when an ignore rule matches it.
 
 ## Known limits
 
@@ -119,6 +118,7 @@ Suppress a line with a comment containing `ghostcommit: ok`. Editing `.ghostcomm
 ```bash
 python tests/test_ghostcommit.py     # stdlib only: golden diff-bomb fixtures in temp git repos
 python tests/test_cli.py             # needs typer rich openai; uses a mock OpenAI-compatible server
+python -m pip install tree-sitter-language-pack==0.13.0  # optional parser coverage
 claude plugin validate .
 npx skills add . --list
 ```

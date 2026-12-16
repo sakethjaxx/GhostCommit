@@ -78,17 +78,39 @@ class LLMError(Exception):
 
 
 def resolve_llm(provider, model, base_url, cfg):
-    name = provider or os.environ.get("GHOSTCOMMIT_PROVIDER") or cfg.get("provider") or "ollama"
+    # Only the caller can select where source code and credentials go.
+    name = provider or os.environ.get("GHOSTCOMMIT_PROVIDER") or "ollama"
     d_base, d_model, key_env = PROVIDERS.get(name, (None, None, None))
-    base = base_url or os.environ.get("GHOSTCOMMIT_BASE_URL") or cfg.get("base_url") or d_base
+    explicit_url = base_url or os.environ.get("GHOSTCOMMIT_BASE_URL")
+    base = explicit_url or d_base
     mdl = model or os.environ.get("GHOSTCOMMIT_MODEL") or cfg.get("model") or d_model
-    if not base or not mdl:
+    if not base or not isinstance(mdl, str) or not mdl:
         raise LLMError(f"provider '{name}' needs --base-url and --model (known presets: {', '.join(PROVIDERS)})")
-    key = os.environ.get("GHOSTCOMMIT_API_KEY") or (os.environ.get(key_env) if key_env else None)
-    local = urlparse(base).hostname in LOCAL_HOSTS
-    if not key and not local:
-        raise LLMError(f"remote endpoint {base} needs a key: set GHOSTCOMMIT_API_KEY" + (f" or {key_env}" if key_env else ""))
-    return base, mdl, key or "local", local
+    try:
+        target = urlparse(base)
+        host, port = target.hostname, target.port
+    except ValueError as e:
+        raise LLMError("invalid LLM endpoint URL") from e
+    if not host or target.username is not None or target.query or target.fragment or target.scheme not in {"http", "https"}:
+        raise LLMError("invalid LLM endpoint URL")
+    if host in LOCAL_HOSTS:
+        return base, mdl, "local", True
+    if target.scheme != "https":
+        raise LLMError("remote LLM endpoints require HTTPS")
+    preset = urlparse(d_base) if d_base else None
+    if key_env and host == preset.hostname and port in {None, 443}:
+        key = os.environ.get(key_env)
+        key_name = key_env
+    else:
+        key = None
+        key_name = "GHOSTCOMMIT_API_KEY"
+    if explicit_url:
+        key = key or os.environ.get("GHOSTCOMMIT_API_KEY")
+        if key_name != "GHOSTCOMMIT_API_KEY":
+            key_name += " or GHOSTCOMMIT_API_KEY"
+    if not key:
+        raise LLMError(f"remote endpoint {host} needs a key: set {key_name}")
+    return base, mdl, key, False
 
 
 def chat_json(client, model, user, name):
@@ -139,10 +161,10 @@ def llm_pass(rep, client, model, max_files, status):
         status.update(f"LLM {model}: file {i}/{min(len(todo), max_files)} ({f['path']})")
         sym = rep["symbols"].get(f["path"], {})
         flags = "\n".join(f"- {x['why']} (line {x['line']})" for x in rep["findings"] if x["file"] == f["path"]) or "- none"
-        user = PROMPT.format(
+        user = audit.redact(PROMPT.format(
             task=rep["task"] or "(unknown: judge regressions only)", path=f["path"], status=f["status"],
             symbols="; ".join(f"{k}={v}" for k, v in sym.items() if v) or "n/a", flags=flags, diff=numbered(f["diff"][:4000]),  # small local models: keep well under a 4k context
-        )
+        ))
         try:
             res = chat_json(client, model, user, "file_audit")
         except LLMError as e:
@@ -189,6 +211,7 @@ def main(
     ctx: typer.Context,
     task: Optional[str] = typer.Option(None, "--task", "-t", help="What the change should do (default: captured prompt, else branch name)."),
     base: Optional[str] = typer.Option(None, "--base", help="Audit REF...HEAD (agent branch / PR) instead of local changes."),
+    staged: bool = typer.Option(False, "--staged", help="Audit only the index, including when it is empty."),
     no_llm: bool = typer.Option(False, "--no-llm", help="Deterministic checks only."),
     json_out: bool = typer.Option(False, "--json", help="Machine-readable report."),
     sarif: Optional[Path] = typer.Option(None, "--sarif", help="Also write SARIF 2.1.0 here."),
@@ -207,17 +230,23 @@ def main(
     for s in (sys.stdout, sys.stderr):
         if hasattr(s, "reconfigure"):
             s.reconfigure(encoding="utf-8", errors="replace")
-    rep = audit.run(repo, task, base, config)
+    try:
+        rep = audit.run(repo, task, base, config, staged_only=staged)
+    except audit.AuditError as e:
+        err.print(f"ghostcommit: {e}", markup=False)
+        raise typer.Exit(2) from e
     notes = []
     if rep["stats"]["files"] and not no_llm:
         try:
-            from openai import OpenAI
+            from openai import DefaultHttpxClient, OpenAI
 
             url, mdl, key, local = resolve_llm(provider, model, base_url, rep["llm"])
             if not local:
                 notes.append(f"sent a secret-redacted diff to {urlparse(url).hostname}")
-            with err.status("LLM audit...") as status:
-                notes += llm_pass(rep, OpenAI(base_url=url, api_key=key, max_retries=0, timeout=timeout), mdl, max_files, status)
+            with OpenAI(base_url=url, api_key=key, max_retries=0, timeout=timeout,
+                        http_client=DefaultHttpxClient(follow_redirects=False, trust_env=not local)) as client:
+                with err.status("LLM audit...") as status:
+                    notes += llm_pass(rep, client, mdl, max_files, status)
         except (LLMError, ImportError) as e:
             notes.append(f"LLM skipped ({str(e)[:140]}); heuristics only. Use --no-llm to silence.")
     if sarif:
@@ -263,7 +292,7 @@ def hook(
         raise typer.Exit(2)
     script = Path(__file__).resolve().as_posix()
     runner = f'uv run --quiet "{script}"' if shutil.which("uv") else f'"{Path(sys.executable).as_posix()}" "{script}"'
-    body = (f"#!/bin/sh\n{MARK}\n{runner} --fail-on {fail_on}{'' if llm else ' --no-llm'} || {{\n"
+    body = (f"#!/bin/sh\n{MARK}\n{runner} --staged --fail-on {fail_on}{'' if llm else ' --no-llm'} || {{\n"
             "  echo 'ghostcommit: commit blocked (bypass once: git commit --no-verify)' >&2\n  exit 1\n}\n")
     hooks.mkdir(parents=True, exist_ok=True)
     f.write_text(body, "utf-8", newline="\n")
