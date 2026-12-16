@@ -6,6 +6,7 @@ import threading
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 SCRIPTS = Path(__file__).resolve().parent.parent / "skills" / "ghostcommit" / "scripts"
@@ -105,12 +106,32 @@ def test_llm_down_degrades_to_heuristics():
 
 
 def test_remote_provider_needs_key():
-    import os
-
-    os.environ.pop("GROQ_API_KEY", None)
-    os.environ.pop("GHOSTCOMMIT_API_KEY", None)
-    res = invoke(two_file_repo(), "--provider", "groq")
+    with patch.dict("os.environ", {"GROQ_API_KEY": "", "GHOSTCOMMIT_API_KEY": "", "GHOSTCOMMIT_BASE_URL": ""}):
+        res = invoke(two_file_repo(), "--provider", "groq")
     assert "needs a key" in res.output and res.exit_code == 0, res.output
+
+
+def test_remote_endpoint_and_credentials_are_caller_controlled():
+    cfg = {"provider": "groq", "base_url": "https://models.example/v1"}
+    with patch.dict("os.environ", {"GROQ_API_KEY": "fixture-groq-key"}, clear=True):
+        local_url, _, local_key, local = ghostcommit.resolve_llm(None, None, None, cfg)
+        assert local and local_url == ghostcommit.PROVIDERS["ollama"][0] and local_key == "local"
+        remote_url, _, remote_key, local = ghostcommit.resolve_llm("groq", None, None, cfg)
+        assert not local and remote_url == ghostcommit.PROVIDERS["groq"][0] and remote_key == "fixture-groq-key"
+        try:
+            ghostcommit.resolve_llm("groq", None, cfg["base_url"], cfg)
+        except ghostcommit.LLMError as e:
+            assert "GHOSTCOMMIT_API_KEY" in str(e)
+        else:
+            raise AssertionError("provider key accepted for a custom endpoint")
+    with patch.dict("os.environ", {"GHOSTCOMMIT_API_KEY": "fixture-custom-key"}, clear=True):
+        assert ghostcommit.resolve_llm(None, "fixture", cfg["base_url"], {})[2] == "fixture-custom-key"
+        assert ghostcommit.resolve_llm(None, "fixture", "http://localhost:1234/v1", {})[2] == "local"
+
+
+def test_cli_reports_invalid_base():
+    res = invoke(two_file_repo(), "--base", "missing-ref", "--no-llm", "--fail-on", "60")
+    assert res.exit_code == 2 and "git rev-parse failed" in res.output and "GREEN" not in res.output, res.output
 
 
 def test_hook_blocks_bad_commit_and_allows_clean():

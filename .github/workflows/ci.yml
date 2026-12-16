@@ -20,6 +20,17 @@ jobs:
       - run: python -m pip install typer rich openai
       - run: python tests/test_ghostcommit.py
       - run: python tests/test_cli.py
+  tree-sitter:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: python -m pip install tree-sitter-language-pack==0.13.0
+      - run: python tests/test_ghostcommit.py
+        env:
+          GHOSTCOMMIT_REQUIRE_TREE_SITTER: "1"
   audit:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
@@ -27,4 +38,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: ./
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: .ghostcommit-base
+          persist-credentials: false
+      - uses: ./.ghostcommit-base

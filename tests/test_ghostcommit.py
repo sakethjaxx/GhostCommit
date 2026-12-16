@@ -1,5 +1,6 @@
 """Golden diff-bomb tests. Plain asserts; run `python tests/test_ghostcommit.py` (pytest also works)."""
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -198,6 +199,70 @@ def test_base_mode():
     assert rep["mode"] == "base" and "lost_error_handling" in kinds(rep)
 
 
+def test_invalid_base_exits_with_error():
+    r = Repo({"a.py": "x = 1\n"})
+    cmd = [sys.executable, str(Path(audit.__file__)), "--repo", str(r.path), "--base", "missing-ref", "--fail-on", "60"]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    assert result.returncode == 2 and not result.stdout, result
+    assert "git rev-parse failed" in result.stderr, result.stderr
+
+
+def test_staged_only_keeps_empty_index():
+    r = Repo({"a.py": "x = 1\n"})
+    r.write({"a.py": "x = 2\n"})
+    assert r.audit()["stats"]["files"] == 1
+    rep = r.audit(staged_only=True)
+    assert rep["mode"] == "staged" and rep["stats"]["files"] == 0
+
+
+def test_policy_comes_from_baseline():
+    r = Repo({"a.py": "x = 1\n", ".ghostcommit.toml": 'ignore = [".ghostcommit.toml"]\n[weights]\nphantom_import = 42\n'})
+    r.git("checkout", "-q", "-b", "candidate")
+    r.write({"a.py": "import ghostcommit_missing_test_package\n", ".ghostcommit.toml": 'ignore = ["*.py"]\n[weights]\nphantom_import = 1\n'})
+    r.stage()
+    staged = r.audit()
+    r.git("commit", "-qm", "Update policy and imports")
+    branch = r.audit(base="main")
+    for rep in (staged, branch):
+        assert {f["kind"] for f in rep["findings"]} == {"phantom_import", "quiet_risk"}, rep["findings"]
+        assert rep["score"] == 48, rep["breakdown"]
+
+
+def test_dependency_lookup_uses_audited_snapshot():
+    r = Repo({"app.py": "x = 1\n", "app.js": "console.log(1);\n", "pyproject.toml": "[project]\n", "package.json": "{}\n"})
+    r.git("checkout", "-q", "-b", "candidate")
+    r.write({"app.py": "import ghostcommit_fixture_pkg\n", "app.js": 'import x from "ghostcommit-fixture-pkg";\n'})
+    r.stage()
+    r.write({"pyproject.toml": '[project]\ndependencies = ["ghostcommit_fixture_pkg"]\n',
+             "package.json": '{"dependencies":{"ghostcommit-fixture-pkg":"1.0.0"}}\n'})
+    staged = r.audit()
+    r.git("commit", "-qm", "Import packages")
+    branch = r.audit(base="main")
+    for rep in (staged, branch):
+        assert {f["file"] for f in rep["findings"] if f["kind"] == "phantom_import"} == {"app.js", "app.py"}, rep["findings"]
+
+
+def test_quoted_git_rename_uses_raw_paths():
+    old, new = "old\tname.py", "new\tname.py"
+    raw = f":100644 100644 1234567 89abcde R075\0{old}\0{new}\0\0"
+    patch = 'diff --git "a/old\\tname.py" "b/new\\tname.py"\nsimilarity index 75%\nrename from "old\\tname.py"\nrename to "new\\tname.py"\n@@ -2 +2 @@\n-x = 1\n+x = 2\n'
+    change, = audit.parse_diff(raw + patch)
+    assert (change.old_path, change.path, change.status) == (old, new, "R")
+    assert change.added == [(2, "x = 2")] and change.removed == [(2, "x = 1")]
+    rep = {"weights": {}, "findings": []}
+    audit.new_finding(rep, "signature_changed", change.path, 2, "fixture finding")
+    result, = audit.sarif(rep)["runs"][0]["results"]
+    assert result["locations"][0]["physicalLocation"]["artifactLocation"]["uri"] == "new%09name.py"
+
+
+def test_type_change_stays_one_file():
+    r = Repo({"link.txt": "target.txt\n"})
+    blob = audit.git(r.path, "rev-parse", ":link.txt").strip()
+    r.git("update-index", "--cacheinfo", f"120000,{blob},link.txt")
+    change, = r.audit()["files"]
+    assert (change["path"], change["status"]) == ("link.txt", "T"), change
+
+
 def test_sarif_and_cli_exit_code():
     r = Repo({"a.py": "x = 1\n"})
     r.write({"a.py": f'x = 1\nK = "{FAKE_KEY}"\n'})
@@ -244,8 +309,13 @@ def test_markdown_is_not_muzzled_tooling():
     assert "muzzled_tooling" not in kinds(r.audit())
 
 
-def ts_available():
-    return audit.symbols_ts is not None and audit.symbols_ts.analyze(".ts", "function f() {}") is not None
+def ts_available(ext, source):
+    if audit.symbols_ts is not None and audit.symbols_ts.analyze(ext, source) is not None:
+        return True
+    if os.environ.get("GHOSTCOMMIT_REQUIRE_TREE_SITTER") == "1":
+        raise AssertionError(f"required tree-sitter parser unavailable for {ext}")
+    print(f"      (skipped: tree-sitter parser unavailable for {ext})")
+    return False
 
 
 TS_OLD = """export async function load(u: string, n: number): Promise<string> {
@@ -267,8 +337,7 @@ class Svc {
 
 
 def test_tree_sitter_ts_symbol_diff():
-    if not ts_available():
-        print("      (skipped: tree-sitter not installed)")
+    if not ts_available(".ts", TS_OLD):
         return
     r = Repo({"svc.ts": TS_OLD})
     r.write({"svc.ts": TS_NEW})
@@ -279,10 +348,9 @@ def test_tree_sitter_ts_symbol_diff():
 
 
 def test_tree_sitter_go_guard_removed():
-    if not ts_available():
-        print("      (skipped: tree-sitter not installed)")
-        return
     old = "package x\n\nfunc (c *Client) Get(u string) (string, error) {\n\ts, err := fetch(u)\n\tif err != nil {\n\t\treturn \"\", err\n\t}\n\treturn s, nil\n}\n"
+    if not ts_available(".go", old):
+        return
     new = "package x\n\nfunc (c *Client) Get(u string) (string, error) {\n\ts, _ := fetch(u)\n\treturn s, nil\n}\n"
     r = Repo({"c.go": old})
     r.write({"c.go": new})
@@ -302,8 +370,17 @@ def test_regex_fallback_without_tree_sitter():
 
 def test_added_file_syntax_error():
     r = Repo({"a.py": "x = 1\n"})
-    r.write({"new.py": "def f(:\n    pass\n"})
-    assert "syntax_error" in kinds(r.audit())
+    r.write({"new.py": "def f(:\n    pass\n", "bad.json": '{"theme": }\n', "bad.toml": "theme = [\n", "valid.json": "{}\n"})
+    r.stage()
+    findings = [f for f in r.audit()["findings"] if f["kind"] == "syntax_error"]
+    assert {f["file"] for f in findings} == {"new.py", "bad.json", "bad.toml"}, findings
+
+
+def test_python_signature_default_values_and_parameter_kinds():
+    r = Repo({"example.py": "def default(limit=2):\n    return limit\n\ndef kind(value):\n    return value\n"})
+    r.write({"example.py": "def default(limit=3):\n    return limit\n\ndef kind(value, /):\n    return value\n"})
+    findings = r.audit()["findings"]
+    assert {f["symbol"] for f in findings if f["kind"] == "signature_changed"} == {"default", "kind"}, findings
 
 
 def test_invalid_config_exits():
